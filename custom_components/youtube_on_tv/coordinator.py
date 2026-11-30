@@ -130,8 +130,10 @@ QUEUE_SETTLE_SECONDS = 5.0
 QUEUE_REQUEST_SECONDS = 3.0
 # Seconds to wait for the TV to join the session after opening YouTube on it.
 LAUNCH_TIMEOUT = 20
-# A TV that just joined the session may miss a video sent at once. If the
-# video hasn't started this many seconds later, it is sent once more.
+# A video sent as soon as the TV joins the session may be lost: the app then
+# restores the video it showed last, over it. The video is sent once more as
+# soon as the TV starts another one, or if it hasn't started this many seconds
+# later.
 PLAY_RETRY_SECONDS = 5.0
 # How often the state is checked while waiting for a video to start.
 VIDEO_POLL_SECONDS = 0.5
@@ -980,21 +982,41 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
         if self._state.video_id == video_id:
             # The TV played the video it was opened with.
             return
+        before = self._state.video_id
         await self.async_command(self.api.play_video, video_id)
-        if await self._async_wait_for_video(video_id, PLAY_RETRY_SECONDS):
+        if await self._async_wait_for_video(video_id, before, PLAY_RETRY_SECONDS):
             return
-        LOGGER.debug(
-            "%s didn't start %s; sending it again", self.config_entry.title, video_id
-        )
+        if self._state.video_id not in (None, before):
+            LOGGER.debug(
+                "%s played %s instead of %s; sending it again",
+                self.config_entry.title,
+                self._state.video_id,
+                video_id,
+            )
+        else:
+            LOGGER.debug(
+                "%s didn't start %s; sending it again",
+                self.config_entry.title,
+                video_id,
+            )
         await self.async_command(self.api.play_video, video_id)
 
-    async def _async_wait_for_video(self, video_id: str, seconds: float) -> bool:
-        """Return True once the TV plays video_id, False after seconds."""
+    async def _async_wait_for_video(
+        self, video_id: str, before: str | None, seconds: float
+    ) -> bool:
+        """Wait for the TV to play video_id.
+
+        Return True once it does. Return False after seconds, or as soon as
+        the TV plays a video other than video_id and before, the one it
+        played when video_id was sent.
+        """
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(seconds):
                 # Polled, not an Event: the video id arrives through whichever
                 # of several state updates the TV happens to send first.
-                while self._state.video_id != video_id:  # noqa: ASYNC110
+                while (playing := self._state.video_id) != video_id:
+                    if playing not in (None, before):
+                        return False
                     await asyncio.sleep(VIDEO_POLL_SECONDS)
                 return True
         return False

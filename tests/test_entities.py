@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 import json
 import logging
@@ -452,6 +453,44 @@ async def test_play_media_sent_again_if_ignored(
         call(VIDEO_ID),
     ]
     assert f"didn't start {VIDEO_ID}; sending it again" in caplog.text
+
+
+async def test_play_media_sent_again_when_the_app_restores_its_video(
+    hass: HomeAssistant,
+    init_integration: FakeLounge,
+    mock_config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A video the app overrode with its last one is sent again at once.
+
+    Seen on a Samsung TV: a video sent as the TV joined was accepted, then
+    the app resumed the video it showed before it was closed.
+    """
+    caplog.set_level(logging.DEBUG, logger="custom_components.youtube_on_tv")
+    coordinator = _app_closed(mock_config_entry)
+    restored = "Abn8xSbJmiE"
+    sent: list[str] = []
+
+    async def play(video_id: str) -> bool:
+        sent.append(video_id)
+        played = restored if len(sent) == 1 else video_id
+        await init_integration.listener.now_playing_changed(_now_playing(played))
+        return True
+
+    init_integration.play_video.side_effect = play
+    with (
+        patch(
+            f"{COORDINATOR}.async_launch_app",
+            side_effect=lambda *_: coordinator.handle_lounge_status(_TV_IN_SESSION),
+        ),
+        # Only the early resend can finish in time.
+        patch(f"{COORDINATOR}.PLAY_RETRY_SECONDS", 30),
+        patch(f"{COORDINATOR}.VIDEO_POLL_SECONDS", 0.01),
+    ):
+        async with asyncio.timeout(2):
+            await _play_media(hass)
+    assert sent == [VIDEO_ID, VIDEO_ID]
+    assert f"played {restored} instead of {VIDEO_ID}" in caplog.text
 
 
 async def test_play_media_sent_anyway_if_the_tv_never_joins(
