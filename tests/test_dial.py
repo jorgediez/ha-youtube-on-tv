@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from custom_components.youtube_on_tv.dial import (
+    MAX_REPLY_BYTES,
     DialConnectionError,
     DialError,
     DialNoScreenError,
@@ -352,6 +353,52 @@ async def test_run_url_on_another_host(
     with patch.object(hass.loop, "getaddrinfo", _resolve({HOST: HOST})):
         assert await async_get_run_url(hass, APP_URL) is None
     assert "stop link on another host" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"text": APP_INFO + " " * MAX_REPLY_BYTES},
+        {"text": APP_INFO, "headers": {"Content-Length": str(MAX_REPLY_BYTES + 1)}},
+    ],
+    ids=["body", "content_length"],
+)
+async def test_oversized_reply_is_refused(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, kwargs: dict
+) -> None:
+    """A reply bigger than any DIAL document is treated as no answer."""
+    aioclient_mock.get(APP_URL, **kwargs)
+    assert await async_get_app_state(hass, APP_URL) is None
+    assert await async_get_run_url(hass, APP_URL) is None
+
+    aioclient_mock.get(
+        LOCATION,
+        text=DESCRIPTION,
+        headers={"Application-URL": f"http://{HOST}:8080/ws/app/"},
+    )
+    with pytest.raises(DialConnectionError):
+        await async_get_screen_from_location(hass, LOCATION)
+
+
+async def test_reply_up_to_the_limit_is_read(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A reply of exactly the limit is read in full."""
+    padding = " " * (MAX_REPLY_BYTES - len(APP_INFO.encode()))
+    aioclient_mock.get(APP_URL, text=padding + APP_INFO)
+    assert await async_get_app_state(hass, APP_URL) == "running"
+
+
+async def test_launch_and_stop_leave_the_body_unread(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Launching and stopping only need the status and headers."""
+    run_url = f"{APP_URL}/run"
+    # A closing response fails if its body is read.
+    aioclient_mock.post(APP_URL, text="x", headers={"LOCATION": run_url}, closing=True)
+    aioclient_mock.delete(run_url, text="x", closing=True)
+    assert await async_launch_app(hass, APP_URL) == run_url
+    await async_stop_app(hass, run_url)
 
 
 @pytest.mark.parametrize("method", ["get", "post", "delete"])
