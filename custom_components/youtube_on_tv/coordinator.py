@@ -12,6 +12,7 @@ import json
 import logging
 import time
 from typing import TYPE_CHECKING, Any
+import uuid
 
 import aiohttp
 from pyytlounge import (
@@ -95,6 +96,9 @@ SUBTITLES_OFF = "off"
 # screen id, i.e. the TV revoked or rotated it.
 _AUTH_ERRORS = (KeyError, IndexError, TypeError, ValueError)
 _CONNECTION_ERRORS = (aiohttp.ClientError, TimeoutError)
+# Namespace of the id Home Assistant presents to YouTube as a remote, one per
+# config entry. Never change it: a new id leaves the old remote behind.
+_REMOTE_ID_NAMESPACE = uuid.UUID("700dd796-7c7d-47d4-affc-a4d549deef84")
 # Consecutive link failures in the background before asking to re-pair, so
 # a transient bad reply from YouTube doesn't trigger a reauth.
 MAX_AUTH_FAILURES = 3
@@ -199,6 +203,15 @@ class _LoungeApi(YtLoungeApi):
     def __init__(self, coordinator: YouTubeOnTvCoordinator, *args: Any) -> None:
         super().__init__(*args)
         self._coordinator = coordinator
+        # pyytlounge picks a random remote id for each client, so every
+        # restart or reload connected as a new remote while YouTube kept the
+        # old one in the TV's lounge, and the new one was put in a lounge
+        # without the TV. The same id each time replaces the old remote, as
+        # the screen id did before pyytlounge 3.5.0, while staying distinct
+        # from other clients of the TV such as iSponsorBlockTV.
+        self.auth.device_id = str(
+            uuid.uuid5(_REMOTE_ID_NAMESPACE, str(coordinator.config_entry.entry_id))
+        )
 
     async def connect(self) -> bool:
         """Connect, dropping a half-set session if the reply can't be handled.

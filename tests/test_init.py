@@ -692,6 +692,40 @@ async def test_failed_connect_drops_half_set_session() -> None:
     assert api._last_event_id == 2
 
 
+async def test_remote_id_is_stable_per_entry() -> None:
+    """Each config entry connects as the same remote after every restart.
+
+    A new remote id per restart left the old remote in the TV's lounge, and
+    YouTube put the new one in a lounge without the TV.
+    """
+
+    def api_for(entry_id: str) -> _LoungeApi:
+        coordinator = MagicMock()
+        coordinator.config_entry.entry_id = entry_id
+        api = _LoungeApi(
+            coordinator, "Home Assistant", EventListener(), logging.getLogger(__name__)
+        )
+        api.auth.screen_id = SCREEN_ID
+        api.auth.lounge_id_token = "token"  # noqa: S105 (a fake token)
+        return api
+
+    api = api_for("entry-1")
+    assert api.auth.device_id == api_for("entry-1").auth.device_id
+    assert api.auth.device_id != api_for("entry-2").auth.device_id
+    assert api.auth.device_id != SCREEN_ID
+
+    reply = MagicMock(status=200)
+    reply.text = AsyncMock(
+        return_value=_bind_reply(
+            ["c", "SID", "", 8], ["S", "GSESSION"], _lounge_status("TVHTML5")
+        )
+    )
+    api.session = MagicMock()
+    api.session.post.return_value.__aenter__.return_value = reply
+    assert await api.connect()
+    assert api.session.post.call_args.kwargs["data"]["id"] == api.auth.device_id
+
+
 def _player_unavailable(hass: HomeAssistant) -> bool:
     """Return True once the media player has gone unavailable."""
     state = hass.states.get("media_player.youtube_on_samsung_neo_qled")
