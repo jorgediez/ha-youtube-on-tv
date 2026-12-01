@@ -1480,7 +1480,16 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
     @callback
     def handle_playback_speed(self, speed: float) -> None:
         """Handle a playback speed change."""
-        self._update_setting(replace(self._state, playback_speed=speed))
+        state = self._state
+        if state.status is PlayerStatus.PLAYING and state.position is not None:
+            # Fix the position reached at the old speed, so the new one only
+            # applies from now on.
+            state = replace(
+                state,
+                position=current_position(state),
+                position_updated_at=dt_util.utcnow(),
+            )
+        self._update_setting(replace(state, playback_speed=speed))
 
     @callback
     def _update_setting(self, new: TvState) -> None:
@@ -1721,8 +1730,16 @@ def current_position(state: TvState) -> float:
         return 0.0
     if state.status is not PlayerStatus.PLAYING or state.position_updated_at is None:
         return state.position
-    elapsed = (dt_util.utcnow() - state.position_updated_at).total_seconds()
-    return state.position + elapsed
+    return state.position + _played_since(state, state.position_updated_at)
+
+
+def _played_since(state: TvState, since: datetime) -> float:
+    """Return how many seconds of video have played since a time.
+
+    The position moves at the playback speed, not one second per second.
+    """
+    elapsed = (dt_util.utcnow() - since).total_seconds()
+    return elapsed * (state.playback_speed or 1)
 
 
 def _position_overrun(state: TvState) -> bool:
@@ -1734,12 +1751,17 @@ def _position_overrun(state: TvState) -> bool:
         or state.position_updated_at is None
     ):
         return False
-    elapsed = (dt_util.utcnow() - state.position_updated_at).total_seconds()
-    return state.position + elapsed > state.duration + POSITION_OVERRUN
+    played = _played_since(state, state.position_updated_at)
+    return state.position + played > state.duration + POSITION_OVERRUN
 
 
 def _equivalent(old: TvState, new: TvState) -> bool:
-    """Return True if new only differs from old by the expected playback progress."""
+    """Return True if new only differs from old by the expected playback progress.
+
+    The progress expected is one second per second whatever the playback
+    speed, because that is how the frontend moves the published position: a
+    report is only kept back when it shows what the frontend already does.
+    """
     if replace(old, position=None, position_updated_at=None) != replace(
         new, position=None, position_updated_at=None
     ):
