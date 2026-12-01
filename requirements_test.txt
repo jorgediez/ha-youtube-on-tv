@@ -1,6 +1,6 @@
 # Home Assistant's own test package, numbered like the release it pins, with
 # pytest and its plugins to match. Dependabot skips its betas.
-pytest-homeassistant==2026.11.0
+pytest-homeassistant==2026.11.3
 # It doesn't install the coverage plugin. The min job leaves this line out: its
 # harness pins its own.
 pytest-cov==7.1.0
