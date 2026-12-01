@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -18,7 +19,13 @@ from pyytlounge import (
 )
 
 from custom_components.youtube_on_tv.const import DOMAIN, SETTLE_DELAY
-from custom_components.youtube_on_tv.coordinator import _LoungeApi
+from custom_components.youtube_on_tv.coordinator import (
+    PlayerStatus,
+    TvState,
+    _LoungeApi,
+    _position_overrun,
+    current_position,
+)
 from homeassistant.components.select import (
     ATTR_OPTION,
     DOMAIN as SELECT_DOMAIN,
@@ -40,6 +47,7 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 
 from .conftest import ENTRY_DATA, FakeLounge
 from .harness import (
@@ -148,6 +156,56 @@ async def test_playback_speed_state(
     )
     await hass.async_block_till_done()
     assert hass.states.get(SPEED_ID).state == expected
+
+
+@pytest.mark.parametrize(
+    ("speed", "expected"), [(None, 60), (1, 60), (2, 70), (0.5, 55)]
+)
+def test_position_follows_playback_speed(
+    freezer: FrozenDateTimeFactory, speed: float | None, expected: float
+) -> None:
+    """The position moves at the playback speed."""
+    state = TvState(
+        status=PlayerStatus.PLAYING,
+        video_id=VIDEO_ID,
+        position=50,
+        position_updated_at=dt_util.utcnow(),
+        duration=200,
+        playback_speed=speed,
+    )
+    freezer.tick(timedelta(seconds=10))
+    assert current_position(state) == expected
+    assert current_position(replace(state, status=PlayerStatus.PAUSED)) == 50
+
+
+def test_overrun_follows_playback_speed(freezer: FrozenDateTimeFactory) -> None:
+    """A slowed-down video near its end isn't taken as played past it."""
+    state = TvState(
+        status=PlayerStatus.PLAYING,
+        video_id=VIDEO_ID,
+        position=190,
+        position_updated_at=dt_util.utcnow(),
+        duration=200,
+    )
+    freezer.tick(timedelta(seconds=60))
+    assert _position_overrun(replace(state, playback_speed=1))
+    assert not _position_overrun(replace(state, playback_speed=0.5))
+
+
+async def test_speed_change_keeps_the_position_reached(
+    hass: HomeAssistant, init_integration: FakeLounge, freezer: FrozenDateTimeFactory
+) -> None:
+    """A new speed applies from the change on, not to the time played before."""
+    coordinator = hass.config_entries.async_entries(DOMAIN)[0].runtime_data
+    listener = init_integration.listener
+    await listener.now_playing_changed(_now_playing(VIDEO_ID))
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(seconds=10))
+    await listener.playback_speed_changed(PlaybackSpeedEvent({"playbackSpeed": "2"}))
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(seconds=5))
+    # 10 s from 10 s at 1x, then 5 s at 2x.
+    assert current_position(coordinator.data) == pytest.approx(30)
 
 
 async def test_playback_speed_select(
