@@ -128,8 +128,15 @@ QUEUE_SETTLE_SECONDS = 5.0
 # asked and given this long to answer, because adding to a queue it reported
 # is reliable while "addVideo" is not.
 QUEUE_REQUEST_SECONDS = 3.0
-# Seconds to wait for YouTube to start on the TV after opening it.
+# Seconds to wait for the TV to join the session after opening YouTube on it.
 LAUNCH_TIMEOUT = 20
+# A video sent as soon as the TV joins the session may be lost: the app then
+# restores the video it showed last, over it. The video is sent once more as
+# soon as the TV starts another one, or if it hasn't started this many seconds
+# later.
+PLAY_RETRY_SECONDS = 5.0
+# How often the state is checked while waiting for a video to start.
+VIDEO_POLL_SECONDS = 0.5
 
 
 class PlayerStatus(StrEnum):
@@ -237,6 +244,8 @@ class _LoungeApi(YtLoungeApi):
         # After the now playing event, so the queue index uses its video.
         if event_type == "nowPlaying" and args and isinstance(args[0], dict):
             self._coordinator.handle_queue(args[0])
+        if event_type == "loungeStatus" and args and isinstance(args[0], dict):
+            self._coordinator.handle_lounge_status(args[0])
 
     async def add_video(self, video_id: str) -> bool:
         """Append a video to the end of the queue."""
@@ -386,6 +395,9 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
         self._pending_queue: tuple[tuple[str, ...], float] | None = None
         # Set to cut a reconnect wait short, after the app was opened.
         self._reconnect_now = asyncio.Event()
+        # Set while the TV is in the session: after opening the app, a command
+        # waits for it, since one sent before the TV joins never reaches it.
+        self._tv_in_session = asyncio.Event()
         # Bound on how long the open event stream may stay silent.
         self._silence: asyncio.Timeout | None = None
         self._unsupported_warned = False
@@ -941,21 +953,73 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
         """Open YouTube on the TV if it's closed, so a command reaches it.
 
         A command sent while the app is closed is accepted by YouTube's
-        servers and never reaches the TV. A TV added with a code opens through
-        its open actions, if it has any; otherwise the command is sent anyway.
+        servers and never reaches the TV. The app is opened with the video,
+        which some TVs play; others, Samsung among them, ignore it and show
+        their last screen. Either way this returns once the TV has joined the
+        session, so the command sent next reaches it. A TV added with a code
+        opens through its open actions, if it has any; otherwise the command
+        is sent anyway.
         """
         if not self.has_app_state:
             await self.async_open_if_closed()
             return
         if self._app_running is not False:
             return
+        self._tv_in_session.clear()
         await self.async_launch(video_id)
-        with contextlib.suppress(TimeoutError):
+        try:
             async with asyncio.timeout(LAUNCH_TIMEOUT):
+                await self._tv_in_session.wait()
+        except TimeoutError:
+            LOGGER.debug(
+                "%s didn't join the session after YouTube was opened",
+                self.config_entry.title,
+            )
+
+    async def async_open_and_play(self, video_id: str) -> None:
+        """Open YouTube on the TV and play a video on it."""
+        await self.async_ensure_running(video_id)
+        if self._state.video_id == video_id:
+            # The TV played the video it was opened with.
+            return
+        before = self._state.video_id
+        await self.async_command(self.api.play_video, video_id)
+        if await self._async_wait_for_video(video_id, before, PLAY_RETRY_SECONDS):
+            return
+        if self._state.video_id not in (None, before):
+            LOGGER.debug(
+                "%s played %s instead of %s; sending it again",
+                self.config_entry.title,
+                self._state.video_id,
+                video_id,
+            )
+        else:
+            LOGGER.debug(
+                "%s didn't start %s; sending it again",
+                self.config_entry.title,
+                video_id,
+            )
+        await self.async_command(self.api.play_video, video_id)
+
+    async def _async_wait_for_video(
+        self, video_id: str, before: str | None, seconds: float
+    ) -> bool:
+        """Wait for the TV to play video_id.
+
+        Return True once it does. Return False after seconds, or as soon as
+        the TV plays a video other than video_id and before, the one it
+        played when video_id was sent.
+        """
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(seconds):
                 # Polled, not an Event: the video id arrives through whichever
                 # of several state updates the TV happens to send first.
-                while self._state.video_id is None:  # noqa: ASYNC110
-                    await asyncio.sleep(0.5)
+                while (playing := self._state.video_id) != video_id:
+                    if playing not in (None, before):
+                        return False
+                    await asyncio.sleep(VIDEO_POLL_SECONDS)
+                return True
+        return False
 
     async def async_queue_set(self, queue: list[str], index: int) -> None:
         """Reorder or trim the queue without interrupting the playing video.
@@ -1064,6 +1128,15 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
     # Event handling
 
     @callback
+    def handle_lounge_status(self, status: dict[str, Any]) -> None:
+        """Note whether the TV is in the session, from its list of devices."""
+        in_session = _screen_in_session(status)
+        if in_session:
+            self._tv_in_session.set()
+        elif in_session is False:
+            self._tv_in_session.clear()
+
+    @callback
     def handle_now_playing(self, event: NowPlayingEvent) -> None:
         """Handle a now playing event."""
         self._last_event_at = dt_util.utcnow()
@@ -1071,6 +1144,8 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
             self._update(self._idle_state(), immediate=True)
             return
         self._app_running = True
+        # A TV reporting a video is in the session.
+        self._tv_in_session.set()
         if event.video_id != self._state.video_id:
             title, channel = self._titles.get(event.video_id, (None, None))
             up_next = self._state.up_next_video_id
@@ -1423,6 +1498,7 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
     def handle_disconnected(self) -> None:
         """Handle the TV ending the session (e.g. YouTube sent to background)."""
         LOGGER.debug("%s ended the lounge session", self.config_entry.title)
+        self._tv_in_session.clear()
         self._cancel_ad_timers()
         self._update(self._cleared(PlayerStatus.OFF), immediate=True)
 
@@ -1614,6 +1690,15 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
         except (*_CONNECTION_ERRORS, ValueError) as err:
             LOGGER.debug("Error fetching title of %s: %s", video_id, err)
             return None
+
+
+def _screen_in_session(status: dict[str, Any]) -> bool | None:
+    """Return whether a loungeStatus lists the TV, None if it can't be read."""
+    try:
+        devices = json.loads(status.get("devices") or "[]")
+        return any(device.get("type") == "LOUNGE_SCREEN" for device in devices)
+    except ValueError, TypeError, AttributeError:
+        return None
 
 
 def _queue_index(queue: tuple[str, ...], state: TvState) -> int | None:

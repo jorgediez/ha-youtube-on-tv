@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
-from unittest.mock import AsyncMock, patch
+import json
+import logging
+from unittest.mock import AsyncMock, call, patch
 
 from freezegun.api import FrozenDateTimeFactory
 import pytest
@@ -17,6 +20,7 @@ from custom_components.youtube_on_tv.const import (
     CONF_SCREEN_ID,
     DOMAIN,
 )
+from custom_components.youtube_on_tv.coordinator import YouTubeOnTvCoordinator
 from custom_components.youtube_on_tv.media_player import parse_video_id
 from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN, SERVICE_PRESS
 from homeassistant.components.media_player import (
@@ -344,32 +348,196 @@ async def test_turn_off_without_running_app(
     assert err.value.translation_key == "launch_failed"
 
 
-async def test_play_media_launches_closed_app(
+COORDINATOR = "custom_components.youtube_on_tv.coordinator"
+# A loungeStatus device list with the TV in it, and one without.
+_TV_IN_SESSION = {
+    "devices": json.dumps(
+        [{"type": "LOUNGE_SCREEN", "name": "YouTube on TV"}, {"type": "REMOTE_CONTROL"}]
+    )
+}
+_TV_NOT_IN_SESSION = {"devices": json.dumps([{"type": "REMOTE_CONTROL"}])}
+
+
+def _now_playing(video_id: str) -> NowPlayingEvent:
+    return NowPlayingEvent(
+        {
+            "videoId": video_id,
+            "currentTime": "0",
+            "duration": "600",
+            "state": str(State.Playing.value),
+        }
+    )
+
+
+def _app_closed(entry: MockConfigEntry) -> YouTubeOnTvCoordinator:
+    coordinator = entry.runtime_data
+    coordinator._app_running = False
+    return coordinator
+
+
+async def _play_media(hass: HomeAssistant) -> None:
+    await hass.services.async_call(
+        MP_DOMAIN,
+        SERVICE_PLAY_MEDIA,
+        {
+            ATTR_ENTITY_ID: PLAYER_ID,
+            ATTR_MEDIA_CONTENT_ID: VIDEO_ID,
+            ATTR_MEDIA_CONTENT_TYPE: "video",
+        },
+        blocking=True,
+    )
+
+
+async def test_play_media_opens_closed_app_then_plays(
     hass: HomeAssistant,
     init_integration: FakeLounge,
-    mock_app_state: AsyncMock,
-    freezer: FrozenDateTimeFactory,
+    mock_config_entry: MockConfigEntry,
 ) -> None:
-    """With YouTube closed, the video is sent with the launch request."""
-    mock_app_state.return_value = "stopped"
-    freezer.tick(APP_STATE_INTERVAL)
-    async_fire_time_changed(hass)
-    await hass.async_block_till_done()
+    """With YouTube closed, the video is played once the TV joins the session.
 
-    module = "custom_components.youtube_on_tv.coordinator"
-    with patch(f"{module}.async_launch_app") as launch:
-        await hass.services.async_call(
-            MP_DOMAIN,
-            SERVICE_PLAY_MEDIA,
-            {
-                ATTR_ENTITY_ID: PLAYER_ID,
-                ATTR_MEDIA_CONTENT_ID: VIDEO_ID,
-                ATTR_MEDIA_CONTENT_TYPE: "video",
-            },
-            blocking=True,
-        )
+    The video also goes with the launch request, but a Samsung TV ignores it
+    and shows its last screen.
+    """
+    coordinator = _app_closed(mock_config_entry)
+
+    async def play(video_id: str) -> bool:
+        await init_integration.listener.now_playing_changed(_now_playing(video_id))
+        return True
+
+    init_integration.play_video.side_effect = play
+    with patch(
+        f"{COORDINATOR}.async_launch_app",
+        side_effect=lambda *_: coordinator.handle_lounge_status(_TV_IN_SESSION),
+    ) as launch:
+        await _play_media(hass)
     launch.assert_awaited_once_with(hass, APP_URL, VIDEO_ID)
+    init_integration.play_video.assert_awaited_once_with(VIDEO_ID)
+
+
+async def test_play_media_not_sent_again_if_the_launch_played_it(
+    hass: HomeAssistant,
+    init_integration: FakeLounge,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A TV that plays the video it was opened with isn't sent it again."""
+    _app_closed(mock_config_entry)
+
+    async def launch(*_: object) -> None:
+        await init_integration.listener.now_playing_changed(_now_playing(VIDEO_ID))
+
+    with patch(f"{COORDINATOR}.async_launch_app", side_effect=launch):
+        await _play_media(hass)
     init_integration.play_video.assert_not_awaited()
+
+
+async def test_play_media_sent_again_if_ignored(
+    hass: HomeAssistant,
+    init_integration: FakeLounge,
+    mock_config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A video the TV ignored right after joining is sent once more."""
+    caplog.set_level(logging.DEBUG, logger="custom_components.youtube_on_tv")
+    coordinator = _app_closed(mock_config_entry)
+    with (
+        patch(
+            f"{COORDINATOR}.async_launch_app",
+            side_effect=lambda *_: coordinator.handle_lounge_status(_TV_IN_SESSION),
+        ),
+        patch(f"{COORDINATOR}.PLAY_RETRY_SECONDS", 0.05),
+        patch(f"{COORDINATOR}.VIDEO_POLL_SECONDS", 0.01),
+    ):
+        await _play_media(hass)
+    assert init_integration.play_video.await_args_list == [
+        call(VIDEO_ID),
+        call(VIDEO_ID),
+    ]
+    assert f"didn't start {VIDEO_ID}; sending it again" in caplog.text
+
+
+async def test_play_media_sent_again_when_the_app_restores_its_video(
+    hass: HomeAssistant,
+    init_integration: FakeLounge,
+    mock_config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A video the app overrode with its last one is sent again at once.
+
+    Seen on a Samsung TV: a video sent as the TV joined was accepted, then
+    the app resumed the video it showed before it was closed.
+    """
+    caplog.set_level(logging.DEBUG, logger="custom_components.youtube_on_tv")
+    coordinator = _app_closed(mock_config_entry)
+    restored = "Abn8xSbJmiE"
+    sent: list[str] = []
+
+    async def play(video_id: str) -> bool:
+        sent.append(video_id)
+        played = restored if len(sent) == 1 else video_id
+        await init_integration.listener.now_playing_changed(_now_playing(played))
+        return True
+
+    init_integration.play_video.side_effect = play
+    with (
+        patch(
+            f"{COORDINATOR}.async_launch_app",
+            side_effect=lambda *_: coordinator.handle_lounge_status(_TV_IN_SESSION),
+        ),
+        # Only the early resend can finish in time.
+        patch(f"{COORDINATOR}.PLAY_RETRY_SECONDS", 30),
+        patch(f"{COORDINATOR}.VIDEO_POLL_SECONDS", 0.01),
+    ):
+        async with asyncio.timeout(2):
+            await _play_media(hass)
+    assert sent == [VIDEO_ID, VIDEO_ID]
+    assert f"played {restored} instead of {VIDEO_ID}" in caplog.text
+
+
+async def test_play_media_sent_anyway_if_the_tv_never_joins(
+    hass: HomeAssistant,
+    init_integration: FakeLounge,
+    mock_config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """If the TV doesn't join in time, the video is still sent."""
+    caplog.set_level(logging.DEBUG, logger="custom_components.youtube_on_tv")
+    _app_closed(mock_config_entry)
+
+    async def play(video_id: str) -> bool:
+        await init_integration.listener.now_playing_changed(_now_playing(video_id))
+        return True
+
+    init_integration.play_video.side_effect = play
+    with (
+        patch(f"{COORDINATOR}.async_launch_app"),
+        patch(f"{COORDINATOR}.LAUNCH_TIMEOUT", 0.05),
+    ):
+        await _play_media(hass)
+    init_integration.play_video.assert_awaited_once_with(VIDEO_ID)
+    assert "didn't join the session after YouTube was opened" in caplog.text
+
+
+async def test_tv_in_session_follows_the_lounge(
+    hass: HomeAssistant,
+    init_integration: FakeLounge,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """The TV counts as in the session from the device list and video reports."""
+    coordinator: YouTubeOnTvCoordinator = mock_config_entry.runtime_data
+    in_session = coordinator._tv_in_session
+
+    coordinator.handle_lounge_status(_TV_IN_SESSION)
+    assert in_session.is_set()
+    coordinator.handle_lounge_status(_TV_NOT_IN_SESSION)
+    assert not in_session.is_set()
+    # An unreadable list changes nothing.
+    coordinator.handle_lounge_status({"devices": "not json"})
+    assert not in_session.is_set()
+
+    await init_integration.listener.now_playing_changed(_now_playing(VIDEO_ID))
+    assert in_session.is_set()
+    coordinator.handle_disconnected()
+    assert not in_session.is_set()
 
 
 async def test_no_turn_on_without_dial(

@@ -25,6 +25,7 @@ from custom_components.youtube_on_tv.const import (
 from custom_components.youtube_on_tv.coordinator import (
     LOUNGE_SILENCE_SECONDS,
     _LoungeApi,
+    _screen_in_session,
 )
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.core import HomeAssistant
@@ -640,6 +641,32 @@ async def test_any_lounge_event_counts_as_activity() -> None:
     )
     await api._process_event("noop", [])
     coordinator.note_lounge_activity.assert_called_once()
+
+
+async def test_lounge_status_reaches_the_coordinator() -> None:
+    """Each list of the session's devices is passed on."""
+    coordinator = MagicMock()
+    api = _LoungeApi(
+        coordinator, "Home Assistant", EventListener(), logging.getLogger(__name__)
+    )
+    event, status = _lounge_status("TVHTML5")
+    await api._process_event(event, [status])
+    coordinator.handle_lounge_status.assert_called_once_with(status)
+
+
+@pytest.mark.parametrize(
+    ("devices", "expected"),
+    [
+        (json.dumps([{"type": "REMOTE_CONTROL"}, {"type": "LOUNGE_SCREEN"}]), True),
+        (json.dumps([{"type": "REMOTE_CONTROL", "name": "Home Assistant"}]), False),
+        (None, False),
+        ("not json", None),
+        (json.dumps(["not a device"]), None),
+    ],
+)
+def test_screen_in_session(devices: str | None, expected: bool | None) -> None:
+    """The TV is in the session when the device list has a screen."""
+    assert _screen_in_session({"devices": devices}) is expected
 
 
 def _bind_reply(*events: list[Any]) -> str:
