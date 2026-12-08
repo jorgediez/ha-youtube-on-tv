@@ -1,10 +1,14 @@
 # YouTube on TV
 
+<!-- ha-marketplace:exclude-start -->
+
 [![Marketplace](https://img.shields.io/badge/Marketplace-Default-41BDF5.svg?logo=homeassistant&logoColor=white)](https://www.home-assistant.io/integrations/marketplace/)
 [![Release](https://img.shields.io/github/v/release/jorgediez/ha-youtube-on-tv)](https://github.com/jorgediez/ha-youtube-on-tv/releases)
 [![Validate](https://github.com/jorgediez/ha-youtube-on-tv/actions/workflows/validate.yml/badge.svg)](https://github.com/jorgediez/ha-youtube-on-tv/actions/workflows/validate.yml)
 [![Tests](https://github.com/jorgediez/ha-youtube-on-tv/actions/workflows/tests.yml/badge.svg)](https://github.com/jorgediez/ha-youtube-on-tv/actions/workflows/tests.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+
+<!-- ha-marketplace:exclude-end -->
 
 A Home Assistant integration to see and control the **YouTube app on your TV**: what's playing — title, channel, thumbnail, state and position — plus playback and the queue. Ads too: an **Ad playing** sensor to mute the TV with, and a **Skip ad** button that presses skip the moment YouTube offers it.
 
@@ -48,6 +52,8 @@ Fire TV uses the same protocol but hasn't been reported on yet.
 
 YouTube Kids is not supported: while a kids profile is on screen the entities are unavailable, and they come back by themselves afterwards.
 
+<!-- ha-marketplace:exclude-start -->
+
 ## Installation
 
 [![Open your Home Assistant instance and open a repository inside the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=jorgediez&repository=ha-youtube-on-tv&category=integration)
@@ -58,6 +64,8 @@ YouTube Kids is not supported: while a kids profile is on screen the entities ar
 On Home Assistant releases before 2026.11, use HACS instead: search for **YouTube on TV**, select **Download**, then restart Home Assistant. The button above opens it there too.
 
 Or copy `custom_components/youtube_on_tv` into your Home Assistant `config/custom_components/` folder and restart. Requires Home Assistant 2026.3 or newer.
+
+<!-- ha-marketplace:exclude-end -->
 
 ## Setup
 
