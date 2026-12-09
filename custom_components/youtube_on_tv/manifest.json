@@ -4,6 +4,7 @@
   "categories": ["media_entertainment.tv_streaming"],
   "codeowners": ["@jorgediez"],
   "config_flow": true,
+  "connectivity": ["cloud", "network"],
   "dependencies": ["ssdp"],
   "documentation": "https://github.com/jorgediez/ha-youtube-on-tv",
   "integration_type": "device",
