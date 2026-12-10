@@ -63,6 +63,10 @@ class YouTubeOnTvMediaPlayer(YouTubeOnTvEntity, MediaPlayerEntity):
         | MediaPlayerEntityFeature.PREVIOUS_TRACK
         | MediaPlayerEntityFeature.PLAY_MEDIA
         | MediaPlayerEntityFeature.MEDIA_ENQUEUE
+        # Experimental: the YouTube app's own volume, not the TV's.
+        | MediaPlayerEntityFeature.VOLUME_SET
+        | MediaPlayerEntityFeature.VOLUME_STEP
+        | MediaPlayerEntityFeature.VOLUME_MUTE
     )
 
     def __init__(self, coordinator: YouTubeOnTvCoordinator) -> None:
@@ -125,6 +129,28 @@ class YouTubeOnTvMediaPlayer(YouTubeOnTvEntity, MediaPlayerEntity):
     def media_position_updated_at(self) -> datetime | None:
         """Return when the position was last reported."""
         return self.coordinator.data.position_updated_at
+
+    @property
+    def volume_level(self) -> float | None:
+        """Return the YouTube app's own volume, 0 to 1."""
+        volume = self.coordinator.data.volume
+        return volume / 100 if volume is not None else None
+
+    @property
+    def is_volume_muted(self) -> bool | None:
+        """Return whether the YouTube app is muted."""
+        return self.coordinator.data.volume_muted
+
+    async def async_set_volume_level(self, volume: float) -> None:
+        """Set the YouTube app's own volume."""
+        await self.coordinator.async_command(
+            self.coordinator.api.set_volume, round(volume * 100)
+        )
+
+    async def async_mute_volume(self, mute: bool) -> None:
+        """Mute or unmute the YouTube app."""
+        api = self.coordinator.api
+        await self.coordinator.async_command(api.mute if mute else api.unmute)
 
     async def async_media_play(self) -> None:
         """Resume playback."""

@@ -27,6 +27,7 @@ from pyytlounge import (
     PlaybackStateEvent,
     State,
     SubtitlesTrackEvent,
+    VolumeChangedEvent,
     YtLoungeApi,
 )
 from pyytlounge.exceptions import (
@@ -166,6 +167,9 @@ class TvState:
     autoplay: bool | None = None
     autoplay_supported: bool = True
     playback_speed: float | None = None
+    # The YouTube app's own volume (0-100), not the TV's.
+    volume: int | None = None
+    volume_muted: bool | None = None
     subtitles: str | None = None
     subtitles_code: str | None = None
     subtitles_track: str | None = None
@@ -274,6 +278,14 @@ class _LoungeApi(YtLoungeApi):
             },
         )
 
+    async def mute(self) -> bool:
+        """Mute the YouTube app, as YouTube's web remote does."""
+        return await self._command("mute")
+
+    async def unmute(self) -> bool:
+        """Unmute the YouTube app, as YouTube's web remote does."""
+        return await self._command("unMute")
+
 
 class _Listener(EventListener):
     """Forwards pyytlounge events to the coordinator."""
@@ -339,6 +351,9 @@ class _Listener(EventListener):
 
     async def playback_speed_changed(self, event: PlaybackSpeedEvent) -> None:
         self._coordinator.handle_playback_speed(event.playback_speed)
+
+    async def volume_changed(self, event: VolumeChangedEvent) -> None:
+        self._coordinator.handle_volume(event.volume, event.muted)
 
 
 class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
@@ -1492,6 +1507,12 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
         self._update_setting(replace(state, playback_speed=speed))
 
     @callback
+    def handle_volume(self, volume: int, muted: bool) -> None:
+        """Handle a change of the YouTube app's own volume or mute."""
+        LOGGER.debug("onVolumeChanged: volume=%s muted=%s", volume, muted)
+        self._update_setting(replace(self._state, volume=volume, volume_muted=muted))
+
+    @callback
     def _update_setting(self, new: TvState) -> None:
         """Store a setting change without disturbing a settling state.
 
@@ -1578,6 +1599,8 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
             autoplay=self._state.autoplay,
             autoplay_supported=self._state.autoplay_supported,
             playback_speed=self._state.playback_speed,
+            volume=self._state.volume,
+            volume_muted=self._state.volume_muted,
             subtitles=self._state.subtitles,
             subtitles_code=self._state.subtitles_code,
             subtitles_track=self._state.subtitles_track,

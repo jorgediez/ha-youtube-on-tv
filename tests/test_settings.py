@@ -16,6 +16,7 @@ from pyytlounge import (
     PlaybackSpeedEvent,
     PlaybackStateEvent,
     SubtitlesTrackEvent,
+    VolumeChangedEvent,
 )
 
 from custom_components.youtube_on_tv.const import DOMAIN, SETTLE_DELAY
@@ -601,3 +602,49 @@ async def test_session_disabled_at_startup(
     api.connect.assert_not_awaited()
     assert hass.states.get(SESSION_SWITCH_ID).state == STATE_OFF
     assert hass.states.get(PLAYER_ID).state == STATE_UNAVAILABLE
+
+
+async def test_app_volume_state(
+    hass: HomeAssistant, init_integration: FakeLounge
+) -> None:
+    """The player shows the YouTube app's own volume and mute."""
+    listener = init_integration.listener
+    await listener.now_playing_changed(_now_playing(VIDEO_ID))
+    await listener.volume_changed(VolumeChangedEvent({"volume": "40", "muted": "true"}))
+    await hass.async_block_till_done()
+
+    state = hass.states.get(PLAYER_ID)
+    assert state.attributes["volume_level"] == 0.4
+    assert state.attributes["is_volume_muted"] is True
+
+
+async def test_app_volume_commands(
+    hass: HomeAssistant, init_integration: FakeLounge
+) -> None:
+    """Volume and mute actions send the YouTube app's own commands."""
+    listener = init_integration.listener
+    await listener.now_playing_changed(_now_playing(VIDEO_ID))
+    await listener.volume_changed(
+        VolumeChangedEvent({"volume": "40", "muted": "false"})
+    )
+    await hass.async_block_till_done()
+
+    for service, data in (
+        ("volume_set", {"volume_level": 0.25}),
+        ("volume_up", {}),
+        ("volume_mute", {"is_volume_muted": True}),
+        ("volume_mute", {"is_volume_muted": False}),
+    ):
+        await hass.services.async_call(
+            "media_player",
+            service,
+            {ATTR_ENTITY_ID: PLAYER_ID, **data},
+            blocking=True,
+        )
+
+    assert [c.args for c in init_integration.set_volume.await_args_list] == [
+        (25,),
+        (50,),
+    ]
+    init_integration.mute.assert_awaited_once_with()
+    init_integration.unmute.assert_awaited_once_with()

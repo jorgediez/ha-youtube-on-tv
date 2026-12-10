@@ -149,6 +149,9 @@ class FakeLounge:
         self.set_auto_play_mode = AsyncMock(return_value=True)
         self.set_playback_speed = AsyncMock(return_value=True)
         self.set_closed_captions = AsyncMock(return_value=True)
+        self.set_volume = AsyncMock(return_value=True)
+        self.mute = AsyncMock(return_value=True)
+        self.unmute = AsyncMock(return_value=True)
         self.screen_name = "YouTube on TV"
 
     async def __aenter__(self) -> FakeLounge:
