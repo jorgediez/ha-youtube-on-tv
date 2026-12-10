@@ -278,13 +278,15 @@ class _LoungeApi(YtLoungeApi):
             },
         )
 
-    async def mute(self) -> bool:
-        """Mute the YouTube app, as YouTube's web remote does."""
-        return await self._command("mute")
+    async def set_muted(self, muted: bool, volume: int) -> bool:
+        """Mute or unmute the YouTube app.
 
-    async def unmute(self) -> bool:
-        """Unmute the YouTube app, as YouTube's web remote does."""
-        return await self._command("unMute")
+        This is setVolume with a "muted" flag, as iSponsorBlockTV mutes ads.
+        YouTube wants the volume with it, or unmuting may leave it silent.
+        """
+        return await self._command(
+            "setVolume", {"volume": volume, "muted": "true" if muted else "false"}
+        )
 
 
 class _Listener(EventListener):

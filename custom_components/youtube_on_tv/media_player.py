@@ -149,8 +149,13 @@ class YouTubeOnTvMediaPlayer(YouTubeOnTvEntity, MediaPlayerEntity):
 
     async def async_mute_volume(self, mute: bool) -> None:
         """Mute or unmute the YouTube app."""
-        api = self.coordinator.api
-        await self.coordinator.async_command(api.mute if mute else api.unmute)
+        # The volume goes along with it. The app can report 0 before an ad
+        # (it fades itself out), and unmuting at 0 would stay silent with no
+        # way back from the TV remote, so 0 or unknown becomes full volume.
+        volume = self.coordinator.data.volume or 100
+        await self.coordinator.async_command(
+            self.coordinator.api.set_muted, mute, volume
+        )
 
     async def async_media_play(self) -> None:
         """Resume playback."""

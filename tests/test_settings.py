@@ -646,5 +646,26 @@ async def test_app_volume_commands(
         (25,),
         (50,),
     ]
-    init_integration.mute.assert_awaited_once_with()
-    init_integration.unmute.assert_awaited_once_with()
+    assert [c.args for c in init_integration.set_muted.await_args_list] == [
+        (True, 40),
+        (False, 40),
+    ]
+
+
+async def test_app_unmute_never_sends_zero_volume(
+    hass: HomeAssistant, init_integration: FakeLounge
+) -> None:
+    """Unmuting with no usable volume known restores full volume."""
+    listener = init_integration.listener
+    await listener.now_playing_changed(_now_playing(VIDEO_ID))
+    await listener.volume_changed(VolumeChangedEvent({"volume": "0", "muted": "true"}))
+    await hass.async_block_till_done()
+
+    await hass.services.async_call(
+        "media_player",
+        "volume_mute",
+        {ATTR_ENTITY_ID: PLAYER_ID, "is_volume_muted": False},
+        blocking=True,
+    )
+
+    init_integration.set_muted.assert_awaited_once_with(False, 100)
