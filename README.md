@@ -45,8 +45,7 @@ Any device whose YouTube app supports "Link with TV code" should work.
 | **Apple TV 4K** | Playback, controls and the queue all work. Added with a TV code: it publishes no DIAL at all, and its YouTube app closes whenever another app comes to the front | [davbebawy](https://github.com/davbebawy) |
 | **TCL Roku TV** | Works, ads included. The **Ad playing** sensor can be a few seconds late | |
 | **Chromecast with Google TV 4K** | Playback, Skip ad, subtitles, title and position all work. Added with a TV code; adding by IP address didn't work | [nwo122383](https://www.reddit.com/user/nwo122383) |
-
-Fire TV uses the same protocol but hasn't been reported on yet.
+| **Amazon Fire TV** (AFTTIFF43) | Everything works. Added with a TV code; discovery and IP address not tried | [nathan-curtis](https://github.com/nathan-curtis) |
 
 **Android TV devices and the Apple TV need a TV code.** A Xiaomi Mi Box was checked with `scripts/dial_scan.py`: it publishes DIAL, but its DIAL server registers no YouTube app even while YouTube is playing, so there's no screen id to discover and no local address to use. The Shield and Onn behaved the same way, an Apple TV publishes no DIAL at all, and a Chromecast with Google TV wouldn't be added by IP address either. Everything works once added with a code, except what needs the TV's address: the **App state** sensor, and closing YouTube. Such a TV can still open YouTube, and play a video while the app is closed, through [open actions](https://github.com/jorgediez/ha-youtube-on-tv/blob/main/docs/automations.md#open-youtube-on-a-tv-added-with-a-code) you configure for it.
 
