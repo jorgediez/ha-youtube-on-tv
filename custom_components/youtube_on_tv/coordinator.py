@@ -393,6 +393,8 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
         # Id of the TV's queue, and a queue change sent but not yet reported.
         self._list_id: str = ""
         self._pending_queue: tuple[tuple[str, ...], float] | None = None
+        # The last queue the TV itself reported.
+        self._reported_queue: tuple[str, ...] | None = None
         # Set to cut a reconnect wait short, after the app was opened.
         self._reconnect_now = asyncio.Event()
         # Set while the TV is in the session: after opening the app, a command
@@ -896,12 +898,13 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
 
     async def async_queue_add(self, video_id: str) -> None:
         """Append a video to the queue, or play it if nothing plays."""
-        if self._state.video_id is None:
-            await self.async_command(self.api.play_video, video_id)
-            return
+        # First, as a queue just sent is known before its video plays.
         if (known := await self._async_queue_to_change()) is not None:
             queue, index = known
             await self._async_resend_queue((*queue, video_id), index)
+            return
+        if self._state.video_id is None:
+            await self.async_command(self.api.play_video, video_id)
             return
         LOGGER.debug("Queue unknown; adding %s with addVideo", video_id)
         await self.async_command(self.api.add_video, video_id)
@@ -915,13 +918,13 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
         keeps its own queue, so the video is inserted there; playing it
         would replace the video on screen.
         """
-        if self._state.video_id is None:
-            await self.async_command(self.api.play_video, video_id)
-            return
         if (known := await self._async_queue_to_change()) is not None:
             queue, index = known
             after = [*queue[: index + 1], video_id, *queue[index + 1 :]]
             await self._async_resend_queue(tuple(after), index)
+            return
+        if self._state.video_id is None:
+            await self.async_command(self.api.play_video, video_id)
             return
         LOGGER.debug("Queue unknown; queueing %s next with insertVideo", video_id)
         await self.async_command(self.api.insert_video, video_id)
@@ -943,11 +946,54 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
         With a Mix's list id the TV carries on with the Mix after the list,
         as it does when the phone app casts one.
         """
+        was_closed = self._app_running is False
         await self.async_ensure_running(video_ids[index])
-        await self.async_command(
-            self.api.set_playlist, video_ids, index, round(position, 1), list_id
-        )
-        self._note_queue(tuple(video_ids), index)
+        args = (video_ids, index, round(position, 1), list_id)
+        self._reported_queue = None
+        if was_closed:
+            # The TV may play that video because it was opened with it, or
+            # restored it, so the queue it reports has to have the list.
+            if await self._async_play_once_open(
+                video_ids[index], self.api.set_playlist, *args
+            ) and not await self._async_tv_has_queue(video_ids):
+                LOGGER.debug("The TV's queue lacks the list; sending it again")
+                await self.async_command(self.api.set_playlist, *args)
+        else:
+            await self.async_command(self.api.set_playlist, *args)
+            if self._state.video_id == video_ids[index]:
+                # The playing video starts over; the TV has yet to say so.
+                self._update_setting(
+                    replace(
+                        self._state,
+                        position=position,
+                        position_updated_at=dt_util.utcnow(),
+                    )
+                )
+        self._note_queue(tuple(video_ids), index, list_id)
+
+    async def async_queue_extend(
+        self, video_ids: list[str], *, after_current: bool, list_id: str = ""
+    ) -> None:
+        """Queue several videos at the end, or after the playing one.
+
+        Sent as one new queue, so the playing video keeps playing. With
+        nothing playing the list is played, and list_id goes with it.
+        """
+        known = await self._async_queue_to_change()
+        if known is None:
+            # Read after the wait: the TV can move on or stop meanwhile.
+            playing = self._state.video_id
+            if playing is None:
+                await self.async_play_list(video_ids, list_id=list_id)
+                return
+            # Playing and the TV reported no queue: the playing video heads
+            # the new queue, so it keeps playing.
+            await self.async_queue_set([playing, *video_ids], 0)
+            return
+        queue, index = list(known[0]), known[1]
+        at = index + 1 if after_current else len(queue)
+        queue[at:at] = video_ids
+        await self._async_resend_queue(tuple(queue), index)
 
     async def async_ensure_running(self, video_id: str) -> None:
         """Open YouTube on the TV if it's closed, so a command reaches it.
@@ -982,10 +1028,20 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
         if self._state.video_id == video_id:
             # The TV played the video it was opened with.
             return
+        await self._async_play_once_open(video_id, self.api.play_video, video_id)
+
+    async def _async_play_once_open(
+        self, video_id: str, command: Callable[..., Awaitable[bool]], *args: Any
+    ) -> bool:
+        """Send a command that plays video_id to a TV that was just opened.
+
+        It is sent again if the TV ignores it or restores its last video.
+        Return True if sending it once was enough.
+        """
         before = self._state.video_id
-        await self.async_command(self.api.play_video, video_id)
+        await self.async_command(command, *args)
         if await self._async_wait_for_video(video_id, before, PLAY_RETRY_SECONDS):
-            return
+            return True
         if self._state.video_id not in (None, before):
             LOGGER.debug(
                 "%s played %s instead of %s; sending it again",
@@ -999,7 +1055,21 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
                 self.config_entry.title,
                 video_id,
             )
-        await self.async_command(self.api.play_video, video_id)
+        await self.async_command(command, *args)
+        return False
+
+    async def _async_tv_has_queue(self, video_ids: list[str]) -> bool:
+        """Return False if the queue the TV reports lacks some of video_ids.
+
+        A TV that reports no queue gets the benefit of the doubt.
+        """
+        await self._async_request_queue()
+        deadline = time.monotonic() + QUEUE_REQUEST_SECONDS
+        while time.monotonic() < deadline:
+            if set(video_ids) <= set(self._reported_queue or ()):
+                return True
+            await asyncio.sleep(0.1)
+        return self._reported_queue is None
 
     async def _async_wait_for_video(
         self, video_id: str, before: str | None, seconds: float
@@ -1073,16 +1143,16 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
         doesn't interrupt it.
         """
         state = self._state
+        # A video just sent may not play yet: it starts from the beginning.
+        position = current_position(state) if queue[index] == state.video_id else 0
+        # A list id from an older queue would not match this one.
+        list_id = self._list_id if state.queue_index is not None else ""
         LOGGER.debug("Sending the queue: %d videos, playing at %d", len(queue), index)
+        self._reported_queue = None
         await self.async_command(
-            self.api.set_playlist,
-            list(queue),
-            index,
-            round(current_position(state), 1),
-            # A list id from an older queue would not match this one.
-            self._list_id if state.queue_index is not None else "",
+            self.api.set_playlist, list(queue), index, round(position, 1), list_id
         )
-        self._note_queue(queue, index)
+        self._note_queue(queue, index, list_id)
 
     async def _async_request_queue(self) -> None:
         """Ask the TV what's playing, which reports its queue too."""
@@ -1090,25 +1160,32 @@ class YouTubeOnTvCoordinator(DataUpdateCoordinator[TvState]):
             await self.api.get_now_playing()
 
     @callback
-    def _note_queue(self, queue: tuple[str, ...], index: int) -> None:
+    def _note_queue(self, queue: tuple[str, ...], index: int, list_id: str) -> None:
         """Publish a queue change sent to the TV before the TV reports it."""
+        if not set(queue) <= set(self._reported_queue or ()):
+            # Else the TV already reported this queue, with its own id.
+            self._list_id = list_id
         self._pending_queue = (queue, time.monotonic() + QUEUE_SETTLE_SECONDS)
         self._set_queue(queue, index)
 
     @callback
     def handle_queue(self, data: dict[str, Any]) -> None:
         """Handle the queue the TV reports along with what's playing."""
-        if list_id := data.get("listId"):
-            self._list_id = list_id
         raw = data.get("mdxExpandedReceiverVideoIdList")
-        if raw is None:
-            return
-        queue = tuple(video_id for video_id in raw.split(",") if video_id)
+        queue = None
+        if raw is not None:
+            queue = tuple(video_id for video_id in raw.split(",") if video_id)
+            self._reported_queue = queue
         if self._pending_queue is not None:
             expected, deadline = self._pending_queue
             if queue != expected and time.monotonic() < deadline:
+                # Maybe still the old queue, so its id is not taken either.
                 return
             self._pending_queue = None
+        if list_id := data.get("listId"):
+            self._list_id = list_id
+        if queue is None:
+            return
         self._set_queue(queue, _queue_index(queue, self._state))
 
     @callback
