@@ -8,4 +8,4 @@ pytest-cov==7.1.0
 # mirrors what Home Assistant itself pins. Bump it when Home Assistant does.
 async-upnp-client==0.49.0
 pyytlounge==3.6.0
-ruff==0.17.6
+ruff==0.17.8
